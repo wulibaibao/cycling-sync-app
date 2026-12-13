@@ -370,8 +370,8 @@ class MainActivity : ComponentActivity() {
                                         //   + 全量重写文件，O(n²)，界面会被卡死。）
                                         val batch = mutableListOf<SyncEvent>()
                                         try {
-                                            SyncEngine(account)
-                                                .sync(selected.toList(), target)
+                                            val engine = SyncEngine(account)
+                                            engine.sync(selected.toList(), target)
                                                 .collect { ev ->
                                                     events.add(ev)
                                                     batch += ev
@@ -385,6 +385,26 @@ class MainActivity : ComponentActivity() {
                                                         else -> Unit
                                                     }
                                                 }
+                                            // 行者 session 过期时引擎会自动重登；把新凭据回写，
+                                            // 否则下次同步又要重新登录一次（多打一轮请求）。
+                                            engine.xingzheSessionId?.let { newSid ->
+                                                if (newSid.isNotBlank() && newSid != account.xingzheSessionId) {
+                                                    account = account.copy(
+                                                        xingzheSessionId = newSid,
+                                                        xingzheUsername = engine.xingzheUsername
+                                                            ?: account.xingzheUsername,
+                                                        xingzheUserId = engine.xingzheUserId
+                                                            ?: account.xingzheUserId,
+                                                        xingzheEnuid = engine.xingzheEnuid
+                                                            ?: account.xingzheEnuid,
+                                                    )
+                                                    withContext(Dispatchers.IO) {
+                                                        runCatching { store.save(account) }
+                                                    }
+                                                    batch += SyncEvent.Info("行者会话已自动刷新")
+                                                    events.add(SyncEvent.Info("行者会话已自动刷新"))
+                                                }
+                                            }
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (e: Exception) {
@@ -606,16 +626,41 @@ class MainActivity : ComponentActivity() {
         client.username = account.xingzheUsername
         client.userId = account.xingzheUserId
         client.enuid = account.xingzheEnuid
-        val list = client.listPrivateWorkouts(offset = 0, limit = 1)
+        var list = client.listPrivateWorkouts(offset = 0, limit = 1)
+        // 行者 sessionid 是 cookie，没有 refresh token —— 过期是必然的。
+        // 存了账号密码就自动重登一次，否则用户每次验证都看到「登录已过期」。
+        var reloggedIn = false
+        if (list.isFailure &&
+            account.xingzheAccount.isNotBlank() && account.xingzhePassword.isNotBlank()
+        ) {
+            val r = client.login(account.xingzheAccount, account.xingzhePassword)
+            if (r.isSuccess) {
+                reloggedIn = true
+                list = client.listPrivateWorkouts(offset = 0, limit = 1)
+            }
+        }
         if (list.isFailure) {
             return PlatformState(
                 status = PlatformStatus.FAILED,
                 detail = list.exceptionOrNull()?.message ?: "验证失败",
             )
         }
+        if (reloggedIn) {
+            // 新凭据回写 —— 下次同步/验证直接用，不用再登一遍
+            runCatching {
+                store.save(
+                    account.copy(
+                        xingzheSessionId = client.sessionId,
+                        xingzheUsername = client.username,
+                        xingzheUserId = client.userId,
+                        xingzheEnuid = client.enuid,
+                    ),
+                )
+            }
+        }
         return PlatformState(
             status = PlatformStatus.VERIFIED,
-            detail = "验证通过，可正常读取活动记录",
+            detail = if (reloggedIn) "会话已自动刷新，验证通过" else "验证通过，可正常读取活动记录",
             displayName = account.displayName(Platform.XINGZHE),
             displayMeta = if (account.xingzheUserId.isNotBlank())
                 "ID ${account.xingzheUserId}" else "",

@@ -94,6 +94,21 @@ class SyncEngine(
     private var igpReady = false
     private var xzReady = false
 
+    /**
+     * 自动重登后的新行者凭据（null=没重登过）。
+     *
+     * 同步结束后由 MainActivity 回写到 CredentialStore —— 否则每次同步
+     * 都要重新登录一次，白白多打一轮请求。
+     */
+    var xingzheSessionId: String? = null
+        private set
+    var xingzheUsername: String? = null
+        private set
+    var xingzheUserId: String? = null
+        private set
+    var xingzheEnuid: String? = null
+        private set
+
     /** 登录所有已配置的平台，返回错误信息（null=全成功） */
     suspend fun loginAll(): String? {
         if (account.onelapConfigured) {
@@ -118,11 +133,80 @@ class SyncEngine(
             // session 有效性靠实际请求判断 —— 先探一次活动列表
             val probe = xingzhe.listPrivateWorkouts(offset = 0, limit = 1)
             if (probe.isFailure) {
-                return "行者登录已失效: ${probe.exceptionOrNull()?.message}"
+                // ⚠️ 行者的 sessionid 是 cookie，**没有 refresh token** —— 过期是必然的
+                // （不像 IGPSPORT 能提前刷新）。所以这里必须自动重新密码登录，
+                // 否则用户每过几天就会撞上「行者登录已失效」+ 整次同步 Fatal。
+                val relogin = reloginXingzhe()
+                if (relogin != null) return relogin
             }
             xzReady = true
         }
         return null
+    }
+
+    /**
+     * 用存着的账号密码重新登录行者，拿新的 sessionid。
+     *
+     * 行者只有密码 / 短信两种登录，没有 token 刷新机制；sessionid cookie
+     * 会在几天后失效。凭据里已经存了账号密码，所以同步时静默重登即可，
+     * 用户无感。
+     *
+     * @return 错误信息（null=重登成功）
+     */
+    private suspend fun reloginXingzhe(): String? {
+        if (account.xingzheAccount.isBlank() || account.xingzhePassword.isBlank()) {
+            return "行者登录已失效：请重新登录（未保存账号密码）"
+        }
+        val r = xingzhe.login(account.xingzheAccount, account.xingzhePassword)
+        if (r.isFailure) {
+            return "行者登录已失效：自动重登失败（${r.exceptionOrNull()?.message}），请重新登录"
+        }
+        // 记下新凭据，同步结束后由 MainActivity 回写 CredentialStore
+        xingzheSessionId = xingzhe.sessionId
+        xingzheUsername = xingzhe.username
+        xingzheUserId = xingzhe.userId
+        xingzheEnuid = xingzhe.enuid
+        // 重登后再探一次，确认新 session 真的能用
+        val recheck = xingzhe.listPrivateWorkouts(offset = 0, limit = 1)
+        if (recheck.isFailure) {
+            return "行者登录已失效：重登后仍无法访问（${recheck.exceptionOrNull()?.message}）"
+        }
+        return null
+    }
+
+    /**
+     * 行者 session 在同步中途失效时也能自愈：重登一次再重试。
+     *
+     * 判重列表拉取和上传都可能撞上 session 过期（判重是循环分页，
+     * 一次同步可能跨几十次请求）。
+     */
+    private suspend fun <T> withXingzheRelogin(block: suspend () -> Result<T>): Result<T> {
+        val first = block()
+        if (first.isSuccess) return first
+        // 只有存了账号密码才能自动重登
+        if (account.xingzheAccount.isBlank() || account.xingzhePassword.isBlank()) return first
+        if (!isXingzheSessionError(first.exceptionOrNull()?.message)) return first
+        val relogin = reloginXingzhe()
+        if (relogin != null) return first
+        return block()
+    }
+
+    /** 判断错误是否属于「session 失效」—— 只有这类才值得重登重试 */
+    private fun isXingzheSessionError(msg: String?): Boolean =
+        isXingzheSessionErrorMessage(msg)
+
+    companion object {
+        /**
+         * 判断行者错误是否属于「session 失效」—— 只有这类才值得重登重试。
+         *
+         * 行者 session 过期时接口的表现（2026-12-06 实测）：
+         * `HTTP 400: {"code":400,"data":{},"msg":"not allowed"}`
+         */
+        fun isXingzheSessionErrorMessage(msg: String?): Boolean {
+            if (msg.isNullOrBlank()) return false
+            return msg.contains("登录已过期") || msg.contains("not allowed") ||
+                msg.contains("HTTP 400") || msg.contains("HTTP 401") || msg.contains("HTTP 403")
+        }
     }
 
     /** 执行同步。targetDate 限定只同步当天（或指定日期）的记录 */
@@ -341,7 +425,8 @@ class SyncEngine(
         val idx = DedupIndex()
         var offset = 0
         while (offset < 200) {
-            val batchRes = xingzhe.listPrivateWorkouts(offset = offset, limit = 20)
+            // 分页拉取可能跨几十次请求，中途 session 过期就自动重登再续
+            val batchRes = withXingzheRelogin { xingzhe.listPrivateWorkouts(offset = offset, limit = 20) }
             if (batchRes.isFailure) break
             val batch = batchRes.getOrThrow()
             if (batch.isEmpty()) break
@@ -546,13 +631,15 @@ class SyncEngine(
         }
         // 标题格式：日期 时段 城市 骑行（与行者 App 生成的一致）
         val (title, city) = buildXingzheTitle(fitOut, rideStartMs)
-        val outcome = xingzhe.uploadFit(
-            fitBytes = fitOut,
-            fileName = fileName,
-            title = title,
-            detail = "来自顽鹿同步",
-            city = city,
-        ).getOrElse {
+        val outcome = withXingzheRelogin {
+            xingzhe.uploadFit(
+                fitBytes = fitOut,
+                fileName = fileName,
+                title = title,
+                detail = "来自顽鹿同步",
+                city = city,
+            )
+        }.getOrElse {
             return RideResult.Failed(date, ride.name, ride.distanceKm, "上传失败: ${it.message}")
         }
         return when (outcome) {
@@ -725,13 +812,15 @@ class SyncEngine(
         val fileName = "igp_${act.rideId}.fit"
         // 标题格式：日期 时段 城市 骑行（与行者 App 生成的一致）
         val (title, city) = buildXingzheTitle(fitOut, actStartMs)
-        val outcome = xingzhe.uploadFit(
-            fitBytes = fitOut,
-            fileName = fileName,
-            title = title,
-            detail = "来自 IGPSPORT 同步",
-            city = city,
-        ).getOrElse {
+        val outcome = withXingzheRelogin {
+            xingzhe.uploadFit(
+                fitBytes = fitOut,
+                fileName = fileName,
+                title = title,
+                detail = "来自 IGPSPORT 同步",
+                city = city,
+            )
+        }.getOrElse {
             return RideResult.Failed(date, name, km, "上传失败: ${it.message}")
         }
         return when (outcome) {
