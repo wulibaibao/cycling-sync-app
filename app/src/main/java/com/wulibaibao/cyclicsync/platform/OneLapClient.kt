@@ -18,7 +18,12 @@ import org.json.JSONObject
 internal class OneLapClient {
     companion object {
         const val BASE = "https://www.onelap.cn"
-        const val LOGIN_API = "$BASE/api/login"
+        // ⚠️ 登录必须走 u.onelap.cn，不能用 $BASE。
+        // 实测（2026-12-15）：www /api/login 也返回 200 + token，但那个 token 打
+        // 数据 API（list / upload）一律 403 "Authorization fail!"，而 /api/userinfo
+        // 却正常 —— 看起来像 token 过期或签名坏了，其实是登录入口不对。
+        // u.onelap.cn 登录拿到的 token 在两个 host 的数据 API 上都有效。
+        const val LOGIN_API = "https://u.onelap.cn/api/login"
         const val LIST_API = "$BASE/api/otm/ride_record/list"
         const val DETAIL_API = "$BASE/api/otm/ride_record/analysis/{id}"
         const val FIT_API = "$BASE/api/otm/ride_record/analysis/fit_content/{key}"
