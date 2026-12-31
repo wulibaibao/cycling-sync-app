@@ -2,6 +2,7 @@ package com.wulibaibao.cyclicsync.data
 
 import com.wulibaibao.cyclicsync.platform.CityResolver
 import com.wulibaibao.cyclicsync.platform.FitCoordRewriter
+import com.wulibaibao.cyclicsync.platform.FitTssWriter
 import com.wulibaibao.cyclicsync.platform.IgpClient
 import com.wulibaibao.cyclicsync.platform.OneLapClient
 import com.wulibaibao.cyclicsync.platform.XingzheClient
@@ -622,7 +623,8 @@ class SyncEngine(
         //   顽鹿 → 行者 同样不转）。
         //   只把 session/lap 的 sub_sport 从 virtual_activity 改成 generic，
         //   否则行者会显示成「虚拟骑行」而不是「骑行」。
-        val fitOut = adaptCoordsToXingzhe(fit)
+        // 补 TSS / NP / IF（行者同样读 FIT session 字段；已有则原样返回）
+        val fitOut = FitTssWriter.addTss(adaptCoordsToXingzhe(fit))
         // md5 必须在转换之后算 —— 字节变了 md5 就变了
         val md5 = com.wulibaibao.cyclicsync.platform.Crypto.md5Bytes(fitOut)
         // 判重 3：md5 辅助键
@@ -695,7 +697,11 @@ class SyncEngine(
             fixSubSport = false,
             convertCoords = !isVirtual,
         )
-        val fitForUpload = rewritten?.bytes ?: fit
+        // ★ 补 TSS / NP / IF / FTP 字段（session）：
+        //   IGPSPORT 不自己算 TSS，只读 FIT session 里的 normalized_power /
+        //   training_stress_score / intensity_factor / threshold_power；
+        //   顽鹿云端 FIT 没有这几个字段 → 传上去 TSS 是空的。
+        val fitForUpload = FitTssWriter.addTss(rewritten?.bytes ?: fit)
 
         // ⚠️ md5 必须在**转换之后**算 —— 坐标转换改了 FIT 字节，md5 会变。
         //    用转换前的 md5 判重，跟服务端存的（转换后的）版本对不上，第 3 道判重形同虚设。
@@ -802,7 +808,8 @@ class SyncEngine(
         // ★ 坐标**原样传，不转换**（用户要求：「igps 传行者不需要转坐标系」）。
         //   只把 session/lap 的 sub_sport 从 virtual_activity 改成 generic，
         //   否则行者会显示成「虚拟骑行」而不是「骑行」。
-        val fitOut = adaptCoordsToXingzhe(fit)
+        // 补 TSS / NP / IF（行者同样读 FIT session 字段；已有则原样返回）
+        val fitOut = FitTssWriter.addTss(adaptCoordsToXingzhe(fit))
         // md5 必须在转换之后算 —— 字节变了 md5 就变了
         val md5 = com.wulibaibao.cyclicsync.platform.Crypto.md5Bytes(fitOut)
         // 判重 3：md5 辅助键

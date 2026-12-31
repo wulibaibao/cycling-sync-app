@@ -59,6 +59,15 @@ release.keystore.keyPassword=...
 
 **失败不写本地历史** —— 失败后可以安全重试，不会漏传。
 
+### TSS / NP / IF 写进 FIT 的 session
+
+IGPSPORT 不会自己从功率序列算 TSS —— 它直接读 FIT session 里的
+`normalized_power`(34) / `training_stress_score`(35) / `intensity_factor`(36) /
+`threshold_power`(45)。顽鹿云端 FIT 没有这几个字段，所以上传前由
+`FitTssWriter` 按逐点功率算好补进去（30 样本滚动平均 → 四次方均值 → 开四次方 = NP，
+IF = NP/FTP，TSS = 时长×NP×IF/(FTP×3600)×100，FTP 默认 230）。
+字节级重打包（保留消息顺序 / 大小端 / CRC），已有字段的 FIT 原样返回。
+
 ### 平台签名密钥来自构建配置
 
 顽鹿 `ONELAP_SIGN_KEY` 与 IGPSPORT `IGP_HMAC_KEY` 是**第三方平台的静态签名常量**，
@@ -162,6 +171,7 @@ gradle testDebugUnitTest --no-daemon
 | `XingzheCryptoTest` | 行者 RSA 公钥 DER 解析（含长格式长度字段） |
 | `DedupTest` | 时间/距离指纹判重容差、时区固定 |
 | `OssSigningRuleTest` | OSS PUT 必须走 RawHttp、不得发送 Content-Type |
+| `FitTssWriterTest` | 小端/大端 FIT 补 session TSS 字段、幂等 |
 
 ## 已知限制
 
